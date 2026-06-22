@@ -1,41 +1,54 @@
 /**
  * EmbeddingService - On-device text embeddings with ONNX/mock fallback
  * Provides vector representations of text for semantic search and RAG
+ *
+ * Real embeddings are produced on-device with Transformers.js
+ * (@xenova/transformers) running a quantized sentence-transformer model
+ * (all-MiniLM-L6-v2, 384 dimensions). If the model cannot be loaded
+ * (e.g. offline first run), it transparently falls back to deterministic
+ * mock embeddings so the rest of the pipeline keeps working.
  */
+
+// Default model: 384-dim quantized sentence transformer that matches
+// `embeddingDimension` below and runs fully on-device via ONNX Runtime.
+const DEFAULT_MODEL = 'Xenova/all-MiniLM-L6-v2';
 
 class EmbeddingService {
   constructor() {
-    this.model = null;
+    this.model = null; // loaded feature-extraction pipeline
+    this.modelName = DEFAULT_MODEL;
     this.isInitialized = false;
     this.embeddingCache = new Map();
     this.cacheSize = 1000; // Maximum cached embeddings
     this.embeddingDimension = 384; // Standard dimension for sentence transformers
-    this.useMockEmbeddings = true; // Fallback to mock embeddings
+    this.useMockEmbeddings = false; // Use the real ONNX model by default
   }
 
   /**
    * Initialize the embedding service
    * @param {Object} options - Configuration options
+   *   - useMockEmbeddings {boolean} force the deterministic mock path
+   *   - modelName {string} override the sentence-transformer model id
    */
   async initialize(options = {}) {
     try {
       console.log('🔤 Initializing EmbeddingService...');
-      
-      // Check if we should use mock embeddings
-      this.useMockEmbeddings = options.useMockEmbeddings !== false;
-      
+
+      // Allow callers to explicitly opt into mock embeddings (e.g. tests).
+      this.useMockEmbeddings = options.useMockEmbeddings === true;
+
       if (this.useMockEmbeddings) {
-        console.log('📝 Using mock embeddings for development');
+        console.log('📝 Using mock embeddings (explicitly requested)');
         this.isInitialized = true;
         return { success: true, mode: 'mock' };
       }
 
-      // Try to load ONNX model
+      // Try to load the real ONNX sentence-transformer model
       await this.loadONNXModel(options);
-      
+
       this.isInitialized = true;
       console.log('✅ EmbeddingService initialized successfully');
-      
+
       return { success: true, mode: 'onnx' };
     } catch (error) {
       console.warn('⚠️ Failed to initialize ONNX model, falling back to mock embeddings:', error.message);
@@ -46,30 +59,28 @@ class EmbeddingService {
   }
 
   /**
-   * Load ONNX model for embeddings
+   * Load the ONNX sentence-transformer model via Transformers.js.
+   *
+   * The model and its weights are downloaded once and cached on-device by
+   * Transformers.js; subsequent loads are served from that cache. Inference
+   * runs locally through ONNX Runtime, so no server round-trip is required.
    */
   async loadONNXModel(options = {}) {
-    // This would typically load a quantized sentence transformer model
-    // For now, we'll simulate the loading process
-    
-    const modelUrl = options.modelUrl || 'https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2';
-    
-    console.log('🔄 Loading ONNX model from:', modelUrl);
-    
-    // Simulate model loading delay
-    await new Promise(resolve => setTimeout(resolve, 1000));
-    
-    // In a real implementation, you would:
-    // 1. Download the ONNX model file
-    // 2. Load it using ONNX Runtime
-    // 3. Initialize the inference session
-    
+    this.modelName = options.modelName || this.modelName;
+
+    console.log('🔄 Loading ONNX embedding model:', this.modelName);
+
+    // Imported lazily so the (large) library is only pulled in when real
+    // embeddings are actually needed, and so the module still loads in
+    // environments where the dependency is unavailable.
+    const {pipeline} = await import('@xenova/transformers');
+
+    // A feature-extraction pipeline turns text into hidden states; mean
+    // pooling + L2 normalization (applied in generateONNXEmbeddings) yields
+    // a single normalized sentence embedding per input.
+    this.model = await pipeline('feature-extraction', this.modelName);
+
     console.log('✅ ONNX model loaded successfully');
-    this.model = { 
-      type: 'onnx',
-      url: modelUrl,
-      dimension: this.embeddingDimension 
-    };
   }
 
   /**
@@ -157,7 +168,11 @@ class EmbeddingService {
   }
 
   /**
-   * Generate embeddings using ONNX model
+   * Generate embeddings using the ONNX sentence-transformer model.
+   *
+   * Tokenization, inference and pooling are handled by Transformers.js.
+   * We request mean pooling and L2 normalization so each text maps to a
+   * single unit-length 384-dim vector suitable for cosine similarity.
    */
   async generateONNXEmbeddings(texts) {
     if (!this.model) {
@@ -165,14 +180,26 @@ class EmbeddingService {
     }
 
     console.log('🧠 Generating ONNX embeddings for:', texts.length, 'texts');
-    
-    // In a real implementation, you would:
-    // 1. Preprocess texts (tokenization, padding)
-    // 2. Run inference using ONNX Runtime
-    // 3. Postprocess outputs
-    
-    // For now, return mock embeddings
-    return await this.generateMockEmbeddings(texts);
+
+    const output = await this.model(texts, {
+      pooling: 'mean',
+      normalize: true,
+    });
+
+    // Transformers.js returns a [batch, dim] Tensor; tolist() gives us a
+    // plain number[][] regardless of batch size.
+    const embeddings = output.tolist();
+
+    // Defensive dimension check so a model mismatch fails loudly instead of
+    // silently corrupting the vector store.
+    if (embeddings.length > 0 && embeddings[0].length !== this.embeddingDimension) {
+      throw new Error(
+        `Embedding dimension mismatch. Expected ${this.embeddingDimension}, ` +
+          `model "${this.modelName}" produced ${embeddings[0].length}`,
+      );
+    }
+
+    return embeddings;
   }
 
   /**
@@ -291,7 +318,8 @@ class EmbeddingService {
       embeddingDimension: this.embeddingDimension,
       cacheSize: this.embeddingCache.size,
       maxCacheSize: this.cacheSize,
-      modelType: this.model ? this.model.type : 'none'
+      modelType: this.useMockEmbeddings ? 'mock' : this.model ? 'onnx' : 'none',
+      modelName: this.useMockEmbeddings ? null : this.modelName
     };
   }
 

@@ -1,18 +1,20 @@
 /**
- * VectorStoreAdapter - On-device vector storage and search with HNSW
- * Provides efficient vector storage and similarity search capabilities
+ * VectorStoreAdapter - On-device vector storage and semantic search
+ *
+ * Stores document embeddings in memory and performs real semantic search
+ * via exact (brute-force) cosine-similarity scoring against every stored
+ * vector. For the dataset sizes this app deals with (a few hundred to a few
+ * thousand guideline/user-detail vectors) exact search is both fast enough
+ * and perfectly accurate — it always returns the true top-K nearest
+ * neighbours rather than the approximate results an ANN index would give.
  */
 
 class VectorStoreAdapter {
   constructor() {
     this.documents = new Map(); // id -> document
     this.vectors = new Map(); // id -> embedding vector
-    this.hnswIndex = null; // HNSW index for fast search
     this.isInitialized = false;
     this.maxElements = 10000; // Maximum number of vectors to store
-    this.efConstruction = 200; // Construction parameter for HNSW
-    this.M = 16; // Maximum number of bi-directional links for each node
-    this.useMockIndex = true; // Fallback to mock implementation
     this.dimension = 384; // Embedding dimension
   }
 
@@ -21,67 +23,15 @@ class VectorStoreAdapter {
    * @param {Object} options - Configuration options
    */
   async initialize(options = {}) {
-    try {
-      console.log('🔍 Initializing VectorStoreAdapter...');
-      
-      this.maxElements = options.maxElements || 10000;
-      this.efConstruction = options.efConstruction || 200;
-      this.M = options.M || 16;
-      this.dimension = options.dimension || 384;
-      this.useMockIndex = options.useMockIndex !== false;
-      
-      if (this.useMockIndex) {
-        console.log('📝 Using mock vector index for development');
-        this.isInitialized = true;
-        return { success: true, mode: 'mock' };
-      }
+    console.log('🔍 Initializing VectorStoreAdapter...');
 
-      // Try to initialize HNSW index
-      await this.initializeHNSWIndex(options);
-      
-      this.isInitialized = true;
-      console.log('✅ VectorStoreAdapter initialized successfully');
-      
-      return { success: true, mode: 'hnsw' };
-    } catch (error) {
-      console.warn('⚠️ Failed to initialize HNSW index, falling back to mock implementation:', error.message);
-      this.useMockIndex = true;
-      this.isInitialized = true;
-      return { success: true, mode: 'mock' };
-    }
-  }
+    this.maxElements = options.maxElements || 10000;
+    this.dimension = options.dimension || 384;
 
-  /**
-   * Initialize HNSW index
-   */
-  async initializeHNSWIndex(options = {}) {
-    // This would typically initialize a real HNSW index
-    // For now, we'll simulate the initialization
-    
-    console.log('🔄 Initializing HNSW index...');
-    console.log(`   - Max elements: ${this.maxElements}`);
-    console.log(`   - Dimension: ${this.dimension}`);
-    console.log(`   - M: ${this.M}`);
-    console.log(`   - ef_construction: ${this.efConstruction}`);
-    
-    // Simulate initialization delay
-    await new Promise(resolve => setTimeout(resolve, 500));
-    
-    // In a real implementation, you would:
-    // 1. Initialize HNSW index with specified parameters
-    // 2. Set up memory management
-    // 3. Prepare for vector insertion and search
-    
-    this.hnswIndex = {
-      type: 'hnsw',
-      maxElements: this.maxElements,
-      dimension: this.dimension,
-      M: this.M,
-      efConstruction: this.efConstruction,
-      elementCount: 0
-    };
-    
-    console.log('✅ HNSW index initialized');
+    this.isInitialized = true;
+    console.log('✅ VectorStoreAdapter initialized successfully');
+
+    return { success: true, mode: 'exact' };
   }
 
   /**
@@ -116,33 +66,7 @@ class VectorStoreAdapter {
     
     this.vectors.set(id, [...embedding]); // Copy array to avoid mutations
 
-    // Add to HNSW index
-    if (this.useMockIndex) {
-      // Mock implementation - just store in memory
-      console.log(`📝 Added document ${id} to mock vector store`);
-    } else {
-      // Real HNSW implementation
-      await this.addToHNSWIndex(id, embedding);
-    }
-
     return true;
-  }
-
-  /**
-   * Add vector to HNSW index
-   */
-  async addToHNSWIndex(id, embedding) {
-    if (!this.hnswIndex) {
-      throw new Error('HNSW index not initialized');
-    }
-
-    // In a real implementation, you would:
-    // 1. Convert embedding to the format expected by HNSW
-    // 2. Add the vector to the index
-    // 3. Update the element count
-    
-    this.hnswIndex.elementCount++;
-    console.log(`🧠 Added vector ${id} to HNSW index`);
   }
 
   /**
@@ -161,30 +85,31 @@ class VectorStoreAdapter {
       throw new Error(`Query embedding dimension mismatch. Expected ${this.dimension}, got ${queryEmbedding.length}`);
     }
 
-    if (this.useMockIndex) {
-      return await this.mockSearch(queryEmbedding, topK, filter);
-    } else {
-      return await this.hnswSearch(queryEmbedding, topK, filter);
-    }
+    return this.exactSearch(queryEmbedding, topK, filter);
   }
 
   /**
-   * Mock search implementation
+   * Exact (brute-force) semantic search.
+   *
+   * Scores the query against every stored vector with cosine similarity and
+   * returns the true top-K nearest neighbours. This is the real semantic
+   * search path: results are ordered by genuine vector similarity, not by
+   * any random or placeholder score.
    */
-  async mockSearch(queryEmbedding, topK, filter) {
+  exactSearch(queryEmbedding, topK, filter) {
     const results = [];
-    
+
     for (const [id, embedding] of this.vectors.entries()) {
       const document = this.documents.get(id);
-      
+
       // Apply filter if provided
       if (filter && !this.matchesFilter(document, filter)) {
         continue;
       }
-      
+
       // Calculate cosine similarity
       const similarity = this.cosineSimilarity(queryEmbedding, embedding);
-      
+
       results.push({
         id,
         document,
@@ -192,29 +117,11 @@ class VectorStoreAdapter {
         distance: 1 - similarity // Convert similarity to distance
       });
     }
-    
+
     // Sort by similarity (descending)
     results.sort((a, b) => b.similarity - a.similarity);
-    
+
     return results.slice(0, topK);
-  }
-
-  /**
-   * HNSW search implementation
-   */
-  async hnswSearch(queryEmbedding, topK, filter) {
-    if (!this.hnswIndex) {
-      throw new Error('HNSW index not initialized');
-    }
-
-    // In a real implementation, you would:
-    // 1. Perform HNSW search to get candidate IDs
-    // 2. Retrieve documents for the candidates
-    // 3. Apply filters if needed
-    // 4. Calculate similarities and sort
-    
-    // For now, fall back to mock search
-    return await this.mockSearch(queryEmbedding, topK, filter);
   }
 
   /**
@@ -230,28 +137,8 @@ class VectorStoreAdapter {
     this.documents.delete(id);
     this.vectors.delete(id);
 
-    if (!this.useMockIndex) {
-      await this.removeFromHNSWIndex(id);
-    }
-
     console.log(`🗑️ Removed document ${id} from vector store`);
     return true;
-  }
-
-  /**
-   * Remove vector from HNSW index
-   */
-  async removeFromHNSWIndex(id) {
-    if (!this.hnswIndex) {
-      throw new Error('HNSW index not initialized');
-    }
-
-    // In a real implementation, you would:
-    // 1. Remove the vector from the HNSW index
-    // 2. Update the element count
-    
-    this.hnswIndex.elementCount--;
-    console.log(`🗑️ Removed vector ${id} from HNSW index`);
   }
 
   /**
@@ -370,11 +257,7 @@ class VectorStoreAdapter {
   async clear() {
     this.documents.clear();
     this.vectors.clear();
-    
-    if (this.hnswIndex) {
-      this.hnswIndex.elementCount = 0;
-    }
-    
+
     console.log('🗑️ Vector store cleared');
   }
 
@@ -384,15 +267,10 @@ class VectorStoreAdapter {
   getStats() {
     return {
       isInitialized: this.isInitialized,
-      useMockIndex: this.useMockIndex,
+      mode: 'exact',
       documentCount: this.documents.size,
       maxElements: this.maxElements,
-      dimension: this.dimension,
-      hnswStats: this.hnswIndex ? {
-        elementCount: this.hnswIndex.elementCount,
-        M: this.hnswIndex.M,
-        efConstruction: this.hnswIndex.efConstruction
-      } : null
+      dimension: this.dimension
     };
   }
 
@@ -446,7 +324,6 @@ class VectorStoreAdapter {
   destroy() {
     this.documents.clear();
     this.vectors.clear();
-    this.hnswIndex = null;
     this.isInitialized = false;
     console.log('🔍 VectorStoreAdapter destroyed');
   }
